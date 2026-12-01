@@ -6,6 +6,8 @@ const uuid = 'd342d11e-d424-4583-b36e-524ab1f0afa4';
 const passWordSha224 = '509eece82eb6910bebef9af9496092d3244b6c0d69ef3aaa4b12c565';
 const bufferSize = 512 * 1024;
 const wsHighWaterMark = 2 * 1024 * 1024;
+const memLimit = 96 * 1024 * 1024;
+let memUsed = 0;
 const maxChunkLen = 4 * 1024;
 const concurrency = 4;
 const urlParamCacheLimit = 20;
@@ -405,23 +407,15 @@ const establishTcpConnection = async (parsedRequest, request) => {
 const manualPipe = async (readable, writable, close) => {
     const safeBufferSize = bufferSize - maxChunkLen, checkInterval = wsHighWaterMark >> 1;
     let bufferView = new Uint8Array(bufferSize), spareBuffer = new ArrayBuffer(maxChunkLen);
-    let offset = 0, transferred = checkInterval, timerId = null, isReading = false, needsFlush = false, protectFlush = false, waitMs = 4, done, value;
+    let offset = 0, transferred = checkInterval, reserved = 0, timerId = null, isReading = false, needsFlush = false, protectFlush = false, waitMs = 4, done, value;
     const flushBuffer = () => {
         if (isReading) return needsFlush = true;
-        if (offset > 0) (writable.send(bufferView.subarray(0, offset)), transferred += offset, offset = 0);
+        if (offset > 0) (memUsed += offset, reserved += offset, writable.send(bufferView.subarray(0, offset)), transferred += offset, offset = 0);
         needsFlush = false, protectFlush = false, timerId && (clearTimeout(timerId), timerId = null);
     };
     const reader = readable.getReader({mode: 'byob'});
     try {
         while (true) {
-            if (transferred >= checkInterval && (transferred = 0, writable.bufferedAmount > wsHighWaterMark)) {
-                while (writable.bufferedAmount > checkInterval) {
-                    if (writable.readyState !== undefined && writable.readyState !== 1) throw new Error("socket closed");
-                    await scheduler.wait((waitMs * (0.8 + Math.random() * 0.4)) | 0);
-                    if (waitMs < 256) waitMs <<= 1;
-                }
-                waitMs = 4;
-            }
             if (offset > 0 && protectFlush) {
                 ({done, value} = await reader.read(new Uint8Array(spareBuffer, 0, maxChunkLen)));
                 bufferView.set(value, offset), spareBuffer = value.buffer;
@@ -431,10 +425,30 @@ const manualPipe = async (readable, writable, close) => {
                 isReading = false, bufferView = new Uint8Array(value.buffer);
             }
             if (done) break;
-            const chunkLen = value.byteLength;
-            offset += chunkLen, needsFlush || offset > safeBufferSize ? flushBuffer() : (protectFlush = chunkLen < maxChunkLen, timerId ||= setTimeout(flushBuffer, 2));
+            offset += value.byteLength, needsFlush || offset > safeBufferSize ? flushBuffer() : (protectFlush = value.byteLength < maxChunkLen, timerId ||= setTimeout(flushBuffer, waitMs >> 2));
+            while (memUsed > memLimit) {
+                const drained = reserved - writable.bufferedAmount;
+                drained > 0 && (memUsed -= drained, reserved = writable.bufferedAmount);
+                if (memUsed <= memLimit) break;
+                if (writable.readyState !== 1) throw new Error("socket closed");
+                await scheduler.wait(4);
+            }
+            if (transferred >= checkInterval) {
+                const drained = reserved - writable.bufferedAmount;
+                drained > 0 && (memUsed -= drained, reserved = writable.bufferedAmount);
+                if (writable.bufferedAmount > wsHighWaterMark) {
+                    while (writable.bufferedAmount > checkInterval) {
+                        if (writable.readyState !== 1) throw new Error("socket closed");
+                        await scheduler.wait(waitMs), waitMs < 128 && (waitMs <<= 1);
+                    }
+                }
+                transferred = 0, waitMs > 4 && (waitMs >>= 1);
+            }
         }
-    } catch {offset = 0, close?.()} finally {isReading = false, flushBuffer()}
+    } catch {offset = 0, close?.()} finally {
+        isReading = false;
+        try {flushBuffer()} finally {memUsed -= reserved, reserved = 0}
+    }
 };
 const createBufferedTcpWriter = (tcpWriter, close) => {
     const buffer = new Uint8Array(32768);
