@@ -1,6 +1,6 @@
 const uuid = 'd342d11e-d424-4583-b36e-524ab1f0afa4';
 const bufferSize = 512 * 1024;
-const wsHighWaterMark = 4 * 1024 * 1024;
+const wsHighWaterMark = 2 * 1024 * 1024;
 const maxChunkLen = 4 * 1024;
 const concurrency = 4;
 const proxyHost = String.fromCharCode(80, 114, 111, 120, 89, 46, 90, 74, 99, 76, 79, 85, 100, 46, 85, 115, 46, 67, 105), traceUrl = 'http://cp.cloudflare.com/cdn-cgi/trace';
@@ -60,7 +60,7 @@ const manualPipe = async (readable, writable, close) => {
             }
             if (done) break;
             chunkLen = value.byteLength, chunkLen < maxChunkLen && (waitMs = 4), offset += chunkLen;
-            needsFlush || offset > safeBufferSize ? flushBuffer() : (protectFlush = chunkLen < maxChunkLen, timerId ||= setTimeout(flushBuffer, waitMs > 4 ? waitMs >> 2 : 2));
+            needsFlush || offset > safeBufferSize ? flushBuffer() : (protectFlush = chunkLen < maxChunkLen, timerId ||= setTimeout(flushBuffer, waitMs >> 2));
             if (transferred >= checkInterval) {
                 if (writable.bufferedAmount > wsHighWaterMark) {
                     do {
